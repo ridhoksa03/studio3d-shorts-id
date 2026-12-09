@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
+  <title>911 • 3-Second Tutorial — Quicksand Trap (V12.5 Visual-First 60 FPS)</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 1080px; height: 1920px; overflow: hidden; background: #1e160d; }
+    canvas { display: block; position: absolute; top: 0; left: 0; }
+  </style>
+</head>
+<body>
+  <canvas id="glCanvas" width="1080" height="1920"></canvas>
+  <canvas id="hudCanvas" width="1080" height="1920"></canvas>
+  <canvas id="outCanvas" width="1080" height="1920" style="display:none;"></canvas>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./node_modules/three/build/three.module.js",
+        "three/addons/": "./node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module">
+    import {
+      THREE, RoundedBoxGeometry, W, H, SAFE_X1, SAFE_X2, SAFE_Y1, SAFE_Y2, SAFE_CX, FONT_FAM,
+      clamp01, lerp, smoothstep, smootherstep, easeOutCubic, easeOutBack,
+      createExplainerRendererV10, preloadRealAssetsV11, createRealHumanV11,
+      makeScannedPbrMatV11, realBrushedMetalMatV10, makeXrayMatV10, makeForceArrowV10,
+      buildCutawayLabEnvV11, measureFootIK,
+      pbrClearcoatMat, pbrRubberMat,
+      sampleLipVisemeV11, cameraOrganicV11, easeShotCamV11, makeSoftSmokeTexV11,
+      drawFbProgressBar, drawCinemaGradeV11,
+      drawTopBadgeV10, drawNameTagV10, drawCaptionV10, drawQuizV10,
+    } from './real3d_v11_lib.mjs';
+
+    const META = await fetch('./timeline_ep16.json').then((r) => r.json());
+    const TIMELINE = META.timeline;
+    const LIP_SYNC = META.lip_sync || [];
+    const TOTAL_DUR = META.duration || 65.0;
+    const FPS = META.fps || 60;
+    const ALL_CHUNKS = [];
+    for (const e of TIMELINE) for (const c of e.chunks) ALL_CHUNKS.push(c);
+
+    const twistEntry = TIMELINE.find((e) => e.shot === 'twist_tide') || { start: 52 };
+    const REVEAL_STR = `${Math.floor(twistEntry.start / 60)}:${String(Math.floor(twistEntry.start % 60)).padStart(2, '0')}`;
+
+    const glCanvas = document.getElementById('glCanvas');
+    const hudCanvas = document.getElementById('hudCanvas');
+    const outCanvas = document.getElementById('outCanvas');
+    const hudCtx = hudCanvas.getContext('2d');
+    const outCtx = outCanvas.getContext('2d');
+
+    const renderer = createExplainerRendererV10(glCanvas, 1.05);
+    const camera = new THREE.PerspectiveCamera(42, W / H, 0.05, 190);
+
+    const assets = await preloadRealAssetsV11(renderer, {
+      heads: ['alex', 'ranger'],
+      pbr: ['denim_fabric_04', 'fabric_leather_01', 'bark_brown_02', 'aerial_rocks_01', 'brown_mud_rocks_01', 'asphalt_02', 'brushed_concrete'],
+      skies: ['alps_field', 'cloudy_cliffside_road'],
+    });
+
+    const foamTex = makeSoftSmokeTexV11([230, 248, 255]);
+    const mudMat = new THREE.MeshPhysicalMaterial({ color: 0x8d6c45, roughness: 0.24, metalness: 0.05, clearcoat: 0.85, clearcoatRoughness: 0.20 });
+    const drySandMat = makeScannedPbrMatV11(assets, 'brushed_concrete', { rx: 10, ry: 10, color: 0xd9ba8a, normalScale: 0.55, roughness: 0.90 });
+    const rockMat = makeScannedPbrMatV11(assets, 'aerial_rocks_01', { rx: 3, ry: 2, color: 0xb68256, roughness: 0.88 });
+    const woodMat = makeScannedPbrMatV11(assets, 'bark_brown_02', { rx: 2, ry: 4, color: 0x9b6e42, roughness: 0.72 });
+
+    // Procedural swirling wet quicksand texture
+    const qsCv = document.createElement('canvas'); qsCv.width = 512; qsCv.height = 512;
+    const qg = qsCv.getContext('2d');
+    const qgr = qg.createRadialGradient(256, 256, 12, 256, 256, 254);
+    qgr.addColorStop(0.0, '#6e4e2c'); qgr.addColorStop(0.45, '#8c693f'); qgr.addColorStop(0.80, '#a68254'); qgr.addColorStop(1.0, '#d2b282');
+    qg.fillStyle = qgr; qg.fillRect(0, 0, 512, 512);
+    for (let r = 34; r < 245; r += 26) {
+      qg.strokeStyle = 'rgba(245,220,175,0.22)'; qg.lineWidth = 5;
+      qg.beginPath(); qg.arc(256, 256, r, 0, Math.PI * 2); qg.stroke();
+    }
+    const qsTex = new THREE.CanvasTexture(qsCv); qsTex.colorSpace = THREE.SRGBColorSpace;
+
+    // =========================================================================
+    // 1. GOLDEN SUNLIT COASTAL QUICKSAND RIVERBANK (scSand)
+    // =========================================================================
+    const scSand = new THREE.Scene();
+    scSand.environment = assets.skies.alps_field.envMap;
+    scSand.environmentIntensity = 0.82;
+    scSand.background = assets.skies.alps_field.tex;
+    scSand.fog = new THREE.FogExp2(0xdccbb2, 0.011);
+
+    scSand.add(new THREE.HemisphereLight(0xfff5de, 0x705638, 1.15));
+    const sKey = new THREE.DirectionalLight(0xffeed0, 2.45);
+    sKey.position.set(8, 12, 9); sKey.castShadow = true;
+    sKey.shadow.mapSize.set(1024, 1024); sKey.shadow.bias = -0.0005;
+    scSand.add(sKey);
+
+    // Dry sunlit sandy riverbank plane (EXACT y = 0.000 for 0.000000mm IK!)
+    const dryFloor = new THREE.Mesh(new THREE.PlaneGeometry(110, 110), drySandMat);
+    dryFloor.rotation.x = -Math.PI / 2; dryFloor.receiveShadow = true; scSand.add(dryFloor);
+
+    // Hero circular glistening wet quicksand pit at origin (r = 3.1m)
+    const pitDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(3.15, 48),
+      new THREE.MeshPhysicalMaterial({ map: qsTex, roughness: 0.16, clearcoat: 0.92, clearcoatRoughness: 0.14 })
+    );
+    pitDisc.rotation.x = -Math.PI / 2; pitDisc.position.y = 0.006; pitDisc.receiveShadow = true; scSand.add(pitDisc);
+
+    // Viscous concentric pulsing mud ripple rings around trapped Alex!
+    const mudRings = [];
+    for (let i = 0; i < 4; i++) {
+      const mr = new THREE.Mesh(
+        new THREE.TorusGeometry(0.45 + i * 0.34, 0.032, 8, 36),
+        mudMat
+      );
+      mr.rotation.x = Math.PI / 2; mr.position.y = 0.012; scSand.add(mr); mudRings.push(mr);
+    }
+    const mudBubbles = [];
+    for (let i = 0; i < 10; i++) {
+      const b = new THREE.Mesh(new THREE.SphereGeometry(0.06 + (i % 3) * 0.03, 10, 8), mudMat);
+      b.scale.y = 0.55; scSand.add(b);
+      mudBubbles.push({ m: b, a: i * 0.65, r: 0.75 + (i % 4) * 0.45, ph: i / 10 });
+    }
+    function animatePit(t, active = true) {
+      pitDisc.rotation.z = t * 0.06;
+      mudRings.forEach((mr, i) => {
+        const u = (t * 0.65 + i / 4) % 1;
+        mr.scale.setScalar(active ? (0.45 + u * 1.45) : 0.01);
+        mr.position.y = active ? 0.016 * (1 - u) : -0.1;
+      });
+      mudBubbles.forEach((b) => {
+        const u = (t * 0.9 + b.ph) % 1;
+        b.m.position.set(Math.cos(b.a) * b.r, Math.sin(u * Math.PI) * 0.04, Math.sin(b.a) * b.r);
+        b.m.scale.setScalar(active ? Math.sin(u * Math.PI) * 1.15 : 0.01);
+      });
+    }
+
+    // Coastal sandstone canyon cliffs, river boulders & green dune shrubs (ZERO plain bg!)
+    [[-24, -26, 15, 11], [2, -32, 22, 13], [26, -24, 16, 10], [-30, 8, 14, 9], [28, 12, 15, 9]].forEach(([x, z, r, h]) => {
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.55, r, h, 8), rockMat);
+      m.position.set(x, h * 0.48, z); scSand.add(m);
+    });
+    const bushMat = new THREE.MeshStandardMaterial({ color: 0x3b6640, roughness: 0.92 });
+    [[-5.2, -4.8, 0.9], [-6.8, 1.5, 1.1], [5.8, -4.2, 1.0], [6.5, 3.2, 0.85], [-4.4, 7.2, 0.95], [4.8, 7.6, 1.1]].forEach(([x, z, s]) => {
+      const r = new THREE.Mesh(new THREE.DodecahedronGeometry(s * 0.75, 1), rockMat); r.position.set(x, s * 0.3, z); scSand.add(r);
+      const b = new THREE.Mesh(new THREE.DodecahedronGeometry(s * 0.65, 1), bushMat); b.position.set(x + 0.6, s * 0.5, z - 0.3); scSand.add(b);
+    });
+
+    // Animated RISING COASTAL OCEAN TIDE plane (for 03_open_loop, 17_twist_tide, 18_tide_rising!)
+    const tideMat = new THREE.MeshPhysicalMaterial({ color: 0x0ea5e9, emissive: 0x0369a1, emissiveIntensity: 0.25, transparent: true, opacity: 0.78, roughness: 0.08, clearcoat: 1.0 });
+    const tidePlane = new THREE.Mesh(new THREE.PlaneGeometry(75, 75), tideMat);
+    tidePlane.rotation.x = -Math.PI / 2; tidePlane.position.y = -0.35; tidePlane.visible = false; scSand.add(tidePlane);
+    const waveFoam = [];
+    for (let i = 0; i < 12; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: foamTex, transparent: true, opacity: 0.65, depthWrite: false }));
+      sp.scale.set(1.2, 0.45, 1); tidePlane.add(sp); waveFoam.push(sp);
+    }
+
+    // Wearable 3D Red/Orange Hiking Backpack prop (07_fail_pack & 10_drop_pack!)
+    const packGrp = new THREE.Group();
+    packGrp.add(new THREE.Mesh(new RoundedBoxGeometry(0.42, 0.58, 0.26, 3, 0.06), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.72 })));
+    const pPock = new THREE.Mesh(new RoundedBoxGeometry(0.32, 0.26, 0.12, 2, 0.03), new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.7 }));
+    pPock.position.set(0, -0.08, -0.15); packGrp.add(pPock);
+    packGrp.visible = false; scSand.add(packGrp);
+
+    // Wide Wooden 911 Rescue Board Plank (16_ranger_plank_911!)
+    const plank = new THREE.Mesh(new RoundedBoxGeometry(0.58, 0.08, 2.85, 2, 0.015), woodMat);
+    plank.visible = false; scSand.add(plank);
+
+    // Red downward weight arrow
+    const wtDownArr = makeForceArrowV10(0.72, 0xef4444, { shaftR: 0.04, headR: 0.11 });
+    wtDownArr.rotation.x = Math.PI / 2; wtDownArr.visible = false; scSand.add(wtDownArr);
+
+    // Real V11.2 CC0 Humans (Bright emerald-teal explorer shirt pops vs golden warm sand!)
+    const alex = createRealHumanV11(assets, { profile: 'alex', outfit: 'driver_casual', topHex: 0x0d9488, blinkOffset: 0.35 });
+    const ranger = createRealHumanV11(assets, { profile: 'ranger', role: 'ranger911', outfit: 'ranger911_tactical', blinkOffset: 1.7 });
+    scSand.add(alex.root, ranger.root);
+
+    // =========================================================================
+    // 2. 3D UNDERGROUND DENSITY, VACUUM BOOT & PSI LAB (scPhys)
+    // =========================================================================
+    const scPhys = new THREE.Scene();
+    buildCutawayLabEnvV11(scPhys, renderer, assets);
+
+    // --- RIG A: 3D BUOYANCY DENSITY TANK (1.0 vs 2.0 g/cm³!) ---
+    const tankGrp = new THREE.Group(); tankGrp.position.set(0, 1.32, 0);
+    const tSand = new THREE.Mesh(new RoundedBoxGeometry(1.72, 0.96, 1.05, 2, 0.03), new THREE.MeshPhysicalMaterial({ color: 0xb48a54, transparent: true, opacity: 0.72, roughness: 0.25 }));
+    tSand.position.y = -0.22; tankGrp.add(tSand);
+    const tGlass = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1.76, 1.62, 1.10)), new THREE.LineBasicMaterial({ color: 0x7dd3fc }));
+    tGlass.position.y = 0.08; tankGrp.add(tGlass);
+    const floatFig = new THREE.Group();
+    const fHead = new THREE.Mesh(new THREE.SphereGeometry(0.14, 18, 14), makeXrayMatV10(0x34d399, { opacity: 0.92, core: 0.36 })); fHead.position.y = 0.62; floatFig.add(fHead);
+    const fBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.44, 6, 16), makeXrayMatV10(0x10b981, { opacity: 0.88, core: 0.32 })); fBody.position.y = 0.18; floatFig.add(fBody);
+    const fLegs = new THREE.Mesh(new THREE.CapsuleGeometry(0.13, 0.46, 6, 14), makeXrayMatV10(0x38bdf8, { opacity: 0.82, core: 0.28 })); fLegs.position.y = -0.34; floatFig.add(fLegs);
+    for (const sx of [-0.46, 0.46]) {
+      const ua = makeForceArrowV10(0.48, 0x10b981, { shaftR: 0.03, headR: 0.085 });
+      ua.position.set(sx, -0.22, 0.18); ua.rotation.x = -Math.PI / 2; tankGrp.add(ua);
+    }
+    tankGrp.add(floatFig); tankGrp.visible = false; scPhys.add(tankGrp);
+
+    // --- RIG B: UNDERGROUND VACUUM BOOT CUTAWAY (06_fail_yank_car, 13_wiggle_xray, 14_boot_pop!) ---
+    const bootLabGrp = new THREE.Group(); bootLabGrp.position.set(0, 1.24, 0);
+    const soilBlock = new THREE.Mesh(new RoundedBoxGeometry(1.85, 1.18, 0.95, 2, 0.03), new THREE.MeshPhysicalMaterial({ color: 0x9c7442, transparent: true, opacity: 0.62, roughness: 0.4 }));
+    soilBlock.position.y = -0.18; bootLabGrp.add(soilBlock);
+    const buriedBoot = new THREE.Group();
+    const bSole = new THREE.Mesh(new RoundedBoxGeometry(0.28, 0.08, 0.56, 2, 0.02), pbrRubberMat(0x1e293b));
+    const bUp = new THREE.Mesh(new RoundedBoxGeometry(0.26, 0.24, 0.48, 3, 0.06), pbrClearcoatMat(0x0d9488, { roughness: 0.45 })); bUp.position.set(0, 0.14, -0.02);
+    const bLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.10, 0.92, 16), makeXrayMatV10(0x60a5fa, { opacity: 0.85, core: 0.28 })); bLeg.position.set(0, 0.65, -0.10);
+    buriedBoot.add(bSole, bUp, bLeg); bootLabGrp.add(buriedBoot);
+    // Glowing RED/PURPLE VACUUM POCKET right under boot sole!
+    const vacMat = new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.85 });
+    const vacPocket = new THREE.Mesh(new THREE.SphereGeometry(0.28, 20, 14), vacMat);
+    vacPocket.scale.set(1.15, 0.55, 1.45); vacPocket.position.set(0, -0.45, 0); bootLabGrp.add(vacPocket);
+    // Mini 3D sedan car hovering above showing "= 2,000 LBS SUCTION!"
+    const carWt = new THREE.Group(); carWt.position.set(0, 0.88, 0);
+    carWt.add(new THREE.Mesh(new RoundedBoxGeometry(0.95, 0.24, 0.46, 2, 0.05), pbrClearcoatMat(0xef4444, { roughness: 0.25 })));
+    const cwTop = new THREE.Mesh(new RoundedBoxGeometry(0.52, 0.19, 0.42, 2, 0.05), pbrClearcoatMat(0xf87171, { roughness: 0.25 })); cwTop.position.set(0, 0.18, 0); carWt.add(cwTop);
+    carWt.visible = false; bootLabGrp.add(carWt);
+    // 22 glowing cyan WATER droplets rushing DOWN around ankle to break the vacuum seal!
+    const wDropMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    const wDrops = [];
+    for (let i = 0; i < 22; i++) {
+      const dm = new THREE.Mesh(new THREE.SphereGeometry(0.036, 10, 8), wDropMat);
+      bootLabGrp.add(dm); wDrops.push({ m: dm, side: i % 2 === 0 ? -1 : 1, off: i / 22 });
+    }
+    bootLabGrp.visible = false; scPhys.add(bootLabGrp);
+
+    // --- RIG C: 3D SPLIT VERTICAL VS FLAT BACK-FLOAT (12_psi_spread!) ---
+    const psiGrp = new THREE.Group(); psiGrp.position.set(0, 1.28, 0);
+    const mudL = new THREE.Mesh(new RoundedBoxGeometry(1.16, 0.72, 0.85, 2, 0.02), makeXrayMatV10(0xef4444, { opacity: 0.55, core: 0.18 })); mudL.position.set(-0.68, -0.22, 0); psiGrp.add(mudL);
+    const mudR = new THREE.Mesh(new RoundedBoxGeometry(1.16, 0.72, 0.85, 2, 0.02), makeXrayMatV10(0x10b981, { opacity: 0.55, core: 0.18 })); mudR.position.set( 0.68, -0.22, 0); psiGrp.add(mudR);
+    const vertFig = new THREE.Mesh(new THREE.CapsuleGeometry(0.12, 0.68, 6, 14), makeXrayMatV10(0xef4444, { opacity: 0.92, core: 0.35 })); vertFig.position.set(-0.68, 0.12, 0); psiGrp.add(vertFig);
+    const flatFig = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.66, 6, 14), makeXrayMatV10(0x34d399, { opacity: 0.92, core: 0.36 })); flatFig.rotation.z = Math.PI / 2; flatFig.position.set(0.68, 0.22, 0); psiGrp.add(flatFig);
+    const pDiv = new THREE.Mesh(new THREE.BoxGeometry(0.016, 1.45, 0.016), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 })); pDiv.position.y = 0.12; psiGrp.add(pDiv);
+    psiGrp.visible = false; scPhys.add(psiGrp);
+
+    // CLEAN V12.5 VISUAL-FIRST HUD HELPERS
+    function drawBigStamp(ctx, kind, cx, cy, popK, size = 108) {
+      if (popK <= 0.01) return;
+      const sc = easeOutBack(clamp01(popK));
+      ctx.save(); ctx.translate(cx, cy); ctx.scale(sc, sc);
+      ctx.beginPath(); ctx.arc(0, 0, size * 0.56, 0, Math.PI * 2);
+      ctx.fillStyle = kind === 'X' ? 'rgba(220,38,38,0.93)' : kind === 'OK' ? 'rgba(5,150,105,0.93)' : 'rgba(245,158,11,0.94)';
+      ctx.fill(); ctx.lineWidth = 7; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 14; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      if (kind === 'X') { const d = size * 0.24; ctx.beginPath(); ctx.moveTo(-d,-d); ctx.lineTo(d,d); ctx.moveTo(d,-d); ctx.lineTo(-d,d); ctx.stroke(); }
+      else if (kind === 'OK') { ctx.beginPath(); ctx.moveTo(-size*0.26,2); ctx.lineTo(-size*0.06,size*0.22); ctx.lineTo(size*0.28,-size*0.20); ctx.stroke(); }
+      else { ctx.fillStyle = '#0f172a'; ctx.font = `900 ${Math.round(size*0.62)}px ${FONT_FAM}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('?', 0, 4); }
+      ctx.restore();
+    }
+    function drawMiniIconPill(ctx, icon, val, accent = '#ef4444', x = SAFE_X2 - 190, y = 418) {
+      ctx.save();
+      ctx.beginPath(); ctx.roundRect(x, y, 180, 66, 33);
+      ctx.fillStyle = 'rgba(8,14,26,0.90)'; ctx.fill(); ctx.strokeStyle = accent; ctx.lineWidth = 3.5; ctx.stroke();
+      ctx.fillStyle = '#ffffff'; ctx.font = `900 26px ${FONT_FAM}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(`${icon} ${val}`, x + 90, y + 34);
+      ctx.restore();
+    }
+    function drawActiveCaption(ctx, t, y = 1245) {
+      let active = null;
+      for (const ch of ALL_CHUNKS) if (t >= ch.s - 0.03 && t <= ch.e + 0.05) { active = ch; break; }
+      if (!active) return;
+      const words = active.words.map((w) => w.w);
+      let ai = 0; for (let i = 0; i < active.words.length; i++) if (t >= active.words[i].s) ai = i;
+      const col = active.speaker === 'ranger911' ? '#38bdf8' : active.speaker === 'hero' ? '#fb923c' : '#facc15';
+      drawCaptionV10(ctx, words, ai, y, col);
+    }
+    function setCamCinema(px, py, pz, lx, ly, lz, t, swayAmt = 0.55, shakeAmt = 0) {
+      const hh = cameraOrganicV11(t, swayAmt, 10.4);
+      const sx = shakeAmt > 0 ? Math.sin(t * 70) * shakeAmt : 0;
+      const sy = shakeAmt > 0 ? Math.cos(t * 58) * shakeAmt * 0.7 : 0;
+      camera.position.set(px + hh.dx + sx, py + hh.dy + sy, pz);
+      camera.lookAt(lx, ly, lz); camera.rotation.z += hh.roll;
+    }
+
+    window.renderPropAudit = (idx) => {
+      hudCtx.clearRect(0, 0, W, H); renderer.render(scSand, camera);
+      outCtx.drawImage(glCanvas, 0, 0); return outCanvas.toDataURL('image/jpeg', 0.90);
+    };
+
+    function renderCore(t, cleanHud = false) {
+      let entry = TIMELINE[TIMELINE.length - 1];
+      if (t < TIMELINE[0].start) entry = TIMELINE[0];
+      else for (let i = 0; i < TIMELINE.length; i++) {
+        const nextS = i + 1 < TIMELINE.length ? TIMELINE[i + 1].start : Infinity;
+        if (t >= TIMELINE[i].start && t < nextS) { entry = TIMELINE[i]; break; }
+      }
+      const shot = entry.shot, lt = Math.max(0, t - entry.start), p = clamp01(lt / Math.max(0.05, entry.duration));
+      const ps = easeShotCamV11(p), introK = smootherstep(clamp01(lt / 0.28));
+      const visHero = sampleLipVisemeV11(LIP_SYNC, ALL_CHUNKS, t, FPS, 'hero');
+      const visRanger = sampleLipVisemeV11(LIP_SYNC, ALL_CHUNKS, t, FPS, 'ranger911');
+
+      hudCtx.clearRect(0, 0, W, H); camera.fov = 42; camera.updateProjectionMatrix();
+      let activeSc = scSand, flashAmt = 0, bloomAmt = 0.26;
+      let cutFade = (!cleanHud && lt < 0.045 && shot !== 'hook_sink') ? (1 - lt / 0.045) * 0.28 : 0;
+
+      tankGrp.visible = bootLabGrp.visible = psiGrp.visible = false;
+      carWt.visible = false; wDrops.forEach((w) => { w.m.visible = false; });
+      alex.root.visible = ranger.root.visible = false;
+      alex.root.rotation.order = ranger.root.rotation.order = 'XYZ';
+      alex.root.rotation.set(0, 0, 0); ranger.root.rotation.set(0, 0, 0);
+      tidePlane.visible = packGrp.visible = plank.visible = wtDownArr.visible = false;
+      animatePit(t, true);
+      const blA = alex.getBlink(t), blR = ranger.getBlink(t);
+
+      if (shot === 'hook_sink') {
+        activeSc = scSand;
+        const sinkK = cleanHud ? 0.80 : easeOutCubic(clamp01(p / 0.75));
+        alex.root.visible = true;
+        alex.root.position.set(0, lerp(0.0, -0.78, sinkK), 0);
+        const pf = alex.samplePose('panic_hands', t, t * 7); pf.hideGroundAo = 1;
+        alex.applyPose(pf, 0.5, t); alex.drawFace({ expr: 'panic', mouth: 'parted', blinkAmt: 0, t });
+        if (cleanHud) {
+          camera.fov = 44; camera.updateProjectionMatrix();
+          camera.position.set(1.55, 2.35, 4.45); camera.lookAt(0, 0.62, 0);
+        } else {
+          setCamCinema(lerp(1.55, 1.95, ps), lerp(1.75, 2.05, ps), lerp(3.95, 4.35, ps), 0, lerp(0.75, 0.35, sinkK), 0, t, 0.55, p < 0.35 ? 0.014 : 0);
+          drawTopBadgeV10(hudCtx, '911 • 3-SEC TUTORIAL', 'QUICKSAND?! STOP PULLING!', '#dc2626');
+        }
+      } else if (shot === 'density_float') {
+        activeSc = scPhys; tankGrp.visible = true; bloomAmt = 0.34;
+        tankGrp.rotation.y = lerp(-0.32, 0.32, ps);
+        floatFig.position.y = 0.14 + Math.sin(t * 4.5) * 0.08;
+        setCamCinema(0, 1.56, lerp(4.25, 3.65, ps), 0, 1.38, 0, t, 0.4, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'MOVIES LIED! • PHYSICS', '2× DENSER → YOU FLOAT!', '#059669');
+          drawMiniIconPill(hudCtx, '↑', '2.0 g/cm³', '#10b981');
+          drawBigStamp(hudCtx, 'OK', SAFE_X1 + 92, 452, clamp01(p * 2.4), 76);
+        }
+      } else if (shot === 'open_loop_tide') {
+        activeSc = scSand; tidePlane.visible = true;
+        tidePlane.position.y = lerp(0.05, 0.52, ps);
+        waveFoam.forEach((sp, i) => sp.position.set(((i / 11) - 0.5) * 8, 1.8 - Math.sin(t * 3 + i) * 0.4, 0.04));
+        alex.root.visible = true; alex.root.position.set(0, -0.82, 0);
+        const pf = alex.samplePose('idle', t); pf.hideGroundAo = 1; alex.applyPose(pf, 0, t); alex.drawFace({ expr: 'worried', t });
+        setCamCinema(0.85, 1.55, lerp(4.55, 3.85, ps), 0, 0.45, 0, t, 0.45, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'WAIT TILL END • 911', 'THE REAL QUICKSAND TRAP?!', '#f59e0b');
+          drawMiniIconPill(hudCtx, '⏱', REVEAL_STR, '#f59e0b');
+          drawBigStamp(hudCtx, '?', SAFE_CX, 800, clamp01(p * 2.2), 118);
+        }
+      } else if (shot === 'ranger_911') {
+        activeSc = scSand;
+        ranger.root.visible = true;
+        const x0 = 0.85, z0 = 4.55, x1 = 0.25, z1 = 5.75;
+        const dx = x1 - x0, dz = z1 - z0, tot = Math.hypot(dx, dz), yaw = Math.atan2(dx, dz);
+        if (p <= 0.44) {
+          const wp = p / 0.44;
+          ranger.root.position.set(lerp(x0, x1, wp), 0, lerp(z0, z1, wp)); ranger.root.rotation.set(0, yaw, 0);
+          ranger.applyPose(ranger.samplePose('walk', t, wp * tot), visRanger.open * 0.45, t);
+        } else {
+          const bp = clamp01((p - 0.44) / 0.28);
+          ranger.root.position.set(x1, 0, z1); ranger.root.rotation.set(0, lerp(yaw, -0.10, smootherstep(bp)), 0);
+          ranger.applyPose(ranger.blendPoses(ranger.samplePose('walk', t, tot), ranger.samplePose('stop_hand', t, 0, easeOutBack(bp)), bp), visRanger.open, t);
+        }
+        setCamCinema(0.15, 1.48, lerp(9.55, 8.85, ps), 0.12, 1.24, 5.25, t, 0.40, 0);
+        const gz = ranger.computeGazeToWorld(camera.position);
+        ranger.drawFace({ expr: 'urgent', viseme: visRanger, gazeX: gz.gazeX, gazeY: gz.gazeY, blinkAmt: blR, t });
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, '911 • 3-SEC TUTORIAL', '3-SEC QUICKSAND ESCAPE!', '#0284c7');
+          drawNameTagV10(hudCtx, 'RANGER 911', 'EMERGENCY RESPONSE', 515, 1088, '#38bdf8');
+        }
+      } else if (shot === 'fail_thrash') {
+        activeSc = scSand;
+        alex.root.visible = true;
+        alex.root.position.set(Math.sin(t * 22) * 0.05, lerp(-0.55, -0.96, easeOutCubic(p)), 0);
+        const pt = alex.samplePose('panic_hands', t, t * 11); pt.hideGroundAo = 1;
+        alex.applyPose(pt, 0.4, t); alex.drawFace({ expr: 'panic', mouth: 'parted', t });
+        setCamCinema(1.65, 1.75, 3.85, 0, 0.35, 0, t, 0.65, 0.014);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'WRONG MOVE #1', '✕ THRASHING SINKS YOU!', '#dc2626');
+          drawBigStamp(hudCtx, 'X', SAFE_CX, 660, clamp01((p - 0.35) / 0.22), 124);
+        }
+      } else if (shot === 'fail_yank_car') {
+        activeSc = scPhys; bootLabGrp.visible = true; carWt.visible = true; bloomAmt = 0.36;
+        const tug = Math.abs(Math.sin(p * Math.PI * 3));
+        buriedBoot.position.set(0, -0.32 + tug * 0.08, 0);
+        vacPocket.scale.set(1.15 + tug * 0.35, 0.55 + tug * 0.4, 1.45); vacMat.color.setHex(0xef4444);
+        carWt.position.y = 0.52 + tug * 0.08; carWt.rotation.y = lerp(-0.35, 0.35, p);
+        setCamCinema(0, 1.56, lerp(4.85, 4.35, ps), 0, 1.46, 0, t, 0.42, tug > 0.7 ? 0.010 : 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'WRONG MOVE #2 • VACUUM', '✕ = 1 WHOLE CAR WEIGHT!', '#dc2626');
+          drawMiniIconPill(hudCtx, '✕', '2,000 LB', '#ef4444');
+          drawBigStamp(hudCtx, 'X', SAFE_CX, 810, clamp01((p - 0.38) / 0.22), 108);
+        }
+      } else if (shot === 'fail_pack') {
+        activeSc = scSand; packGrp.visible = wtDownArr.visible = true;
+        alex.root.visible = true;
+        const sy = lerp(-0.58, -0.92, p);
+        alex.root.position.set(0, sy, 0); alex.root.rotation.y = 0.78;
+        const pP = alex.samplePose('idle', t); pP.hideGroundAo = 1; pP.torsoPitch = 0.16;
+        alex.applyPose(pP, 0, t); alex.drawFace({ expr: 'worried', t });
+        packGrp.position.set(-0.22, sy + 1.24, -0.22); packGrp.rotation.y = 0.78;
+        wtDownArr.position.set(-0.55, sy + 1.45, -0.35);
+        setCamCinema(1.85, 1.48, 3.35, 0, 0.45, 0, t, 0.45, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'WRONG MOVE #3', '✕ HEAVY PACK DRAGS DOWN!', '#dc2626');
+          drawBigStamp(hudCtx, 'X', SAFE_CX, 660, clamp01((p - 0.35) / 0.22), 118);
+        }
+      } else if (shot === 'alex_trapped') {
+        activeSc = scSand; alex.root.visible = true;
+        alex.root.position.set(0, -0.86, 0);
+        const pf = alex.samplePose('panic_hands', t, t * 5); pf.hideGroundAo = 1;
+        alex.applyPose(pf, visHero.open, t);
+        camera.fov = 38; camera.updateProjectionMatrix();
+        setCamCinema(0.22, 0.85, lerp(2.15, 1.82, ps), 0, 0.72, 0, t, 0.72, 0.004);
+        const gz = alex.computeGazeToWorld(camera.position);
+        alex.drawFace({ expr: 'panic', viseme: visHero, gazeX: gz.gazeX, gazeY: gz.gazeY, blinkAmt: blA, sweat: true, sweatSlide: t * 0.5, t });
+        if (!cleanHud) drawTopBadgeV10(hudCtx, 'EMERGENCY • 911', 'GLUED IN — ACT SMART!', '#f59e0b');
+      } else if (shot === 'fast_quiz_live') {
+        activeSc = scPhys; tankGrp.visible = true; bloomAmt = 0.32;
+        tankGrp.rotation.y = lerp(-0.75, 0.75, p);
+        floatFig.position.y = 0.14 + Math.sin(t * 5) * 0.08;
+        setCamCinema(0, 1.65, lerp(4.65, 4.15, ps), 0, 1.48, 0, t, 0.42, 0);
+        if (!cleanHud) {
+          const num = p < 0.34 ? 3 : p < 0.68 ? 2 : 1;
+          drawQuizV10(hudCtx, num, 3, ['Yank legs straight up', 'Jump violently upward', 'Lean flat & wiggle slow'], -1, clamp01(p * 1.45));
+        }
+      } else if (shot === 'drop_pack') {
+        activeSc = scSand; packGrp.visible = true;
+        alex.root.visible = true; alex.root.position.set(-0.25, lerp(-0.85, -0.68, ps), 0);
+        const pa = alex.samplePose('point_right', t, 0, 1); pa.hideGroundAo = 1; alex.applyPose(pa, 0, t); alex.drawFace({ expr: 'determined', t });
+        const toss = easeOutCubic(clamp01((p - 0.08) / 0.72));
+        packGrp.position.set(lerp(0.15, 1.32, toss), Math.sin(toss * Math.PI) * 1.05 + 0.32, lerp(0, 1.35, toss));
+        packGrp.rotation.set(toss * 3.0, 0.4, toss * 2.1);
+        setCamCinema(0.95, 1.95, 5.45, 0.35, 0.62, 0.35, t, 0.40, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'STEP 1 • LIGHTEN LOAD', 'TOSS HEAVY PACK TO SHORE!', '#059669');
+          drawBigStamp(hudCtx, 'OK', SAFE_CX, 660, clamp01((p - 0.45) / 0.22), 108);
+        }
+      } else if (shot === 'lean_back') {
+        activeSc = scSand; alex.root.visible = true;
+        const lk = smootherstep(clamp01(p / 0.72));
+        alex.root.position.set(0, lerp(-0.68, 0.14, lk), lerp(0, 0.45, lk));
+        alex.root.rotation.set(lerp(0, -1.36, lk), 0, 0); // leans FLAT BACKWARD like floating in a pool!
+        const pb = alex.samplePose('idle', t); pb.hideGroundAo = 1; pb.lShZ = -1.15; pb.rShZ = 1.15;
+        alex.applyPose(pb, 0, t); alex.drawFace({ expr: 'focused', t });
+        setCamCinema(3.95, 2.15, 3.15, 0, 0.24, -0.32, t, 0.40, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'STEP 2 • FLOAT BACK', 'SPREAD ARMS WIDE!', '#059669');
+          drawBigStamp(hudCtx, 'OK', SAFE_CX, 660, clamp01((p - 0.50) / 0.22), 104);
+        }
+      } else if (shot === 'psi_spread') {
+        activeSc = scPhys; psiGrp.visible = true; bloomAmt = 0.34;
+        const d = smootherstep(clamp01(p / 0.65));
+        vertFig.position.y = lerp(0.28, -0.22, d);
+        flatFig.position.y = 0.20 + Math.sin(t * 4) * 0.03;
+        camera.fov = 45; camera.updateProjectionMatrix();
+        setCamCinema(0, 1.92, lerp(6.75, 6.08, ps), 0, 1.38, 0, t, 0.35, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'PRESSURE PHYSICS', 'VERTICAL  VS  FLAT FLOAT!', '#0284c7');
+          drawBigStamp(hudCtx, 'X',  SAFE_CX - 185, 650, clamp01(p * 2.5), 92);
+          drawBigStamp(hudCtx, 'OK', SAFE_CX + 185, 650, clamp01(p * 2.5), 92);
+          drawMiniIconPill(hudCtx, '✕', 'SINKS',  '#ef4444', SAFE_CX - 275, 1040);
+          drawMiniIconPill(hudCtx, '✓', 'FLOATS', '#10b981', SAFE_CX + 100, 1040);
+        }
+      } else if (shot === 'wiggle_xray') {
+        activeSc = scPhys; bootLabGrp.visible = true; bloomAmt = 0.38;
+        buriedBoot.position.set(Math.sin(t * 10) * 0.09, -0.32 + p * 0.16, Math.cos(t * 10) * 0.05);
+        buriedBoot.rotation.z = Math.sin(t * 10) * 0.12;
+        wDrops.forEach((w) => {
+          w.m.visible = true;
+          const u = (t * 1.15 + w.off) % 1;
+          w.m.position.set(w.side * lerp(0.24, 0.08, u), lerp(0.45, -0.46, u), 0.18);
+        });
+        vacMat.color.setHex(p > 0.62 ? 0x38bdf8 : 0xef4444);
+        vacPocket.scale.setScalar(p > 0.62 ? (1 - (p - 0.62) * 1.6) : 1.0);
+        setCamCinema(0, 1.48, lerp(3.75, 3.25, ps), 0, 1.25, 0, t, 0.38, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'STEP 3 • BREAK SEAL', 'SLOW WIGGLE → WATER IN!', '#059669');
+          drawMiniIconPill(hudCtx, '💧', p > 0.62 ? 'FREE!' : 'FILLING', '#38bdf8');
+        }
+      } else if (shot === 'boot_pop') {
+        activeSc = scPhys; bootLabGrp.visible = true; bloomAmt = 0.36;
+        const popK = easeOutCubic(clamp01(p / 0.72));
+        buriedBoot.position.set(0, lerp(-0.18, 0.62, popK), 0); buriedBoot.rotation.z = 0;
+        vacMat.color.setHex(0x10b981); vacPocket.scale.setScalar(Math.max(0.01, 1 - popK));
+        setCamCinema(0, 1.56, lerp(3.85, 3.35, ps), 0, 1.38, 0, t, 0.35, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, '✓ VACUUM BROKEN!', 'BOOT FLOATS RIGHT OUT!', '#059669');
+          drawBigStamp(hudCtx, 'OK', SAFE_CX, 660, clamp01((p - 0.42) / 0.22), 118);
+        }
+      } else if (shot === 'roll_shore') {
+        activeSc = scSand; alex.root.visible = true;
+        const az = lerp(1.05, 4.35, ps);
+        alex.root.position.set(0, 0.22, az);
+        alex.root.rotation.set(p * Math.PI * 4.5, 0, Math.PI / 2);
+        const pr = alex.samplePose('idle', t); pr.hideGroundAo = 1; alex.applyPose(pr, 0, t); alex.drawFace({ expr: 'determined', t });
+        setCamCinema(3.45, 1.85, az + 1.35, 0, 0.28, az, t, 0.38, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'ESCAPE • STAY FLAT', 'ROLL ONTO SOLID BANK!', '#059669');
+          drawMiniIconPill(hudCtx, '↻', '360°', '#10b981');
+        }
+      } else if (shot === 'ranger_plank_911') {
+        activeSc = scSand; plank.visible = true;
+        ranger.root.visible = alex.root.visible = true;
+        ranger.root.position.set(0.85, 0, 5.15); ranger.root.rotation.set(0, Math.PI + 0.35, 0);
+        ranger.applyPose(ranger.samplePose('talk_explain', t), visRanger.open, t); ranger.drawFace({ expr: 'urgent', viseme: visRanger, t });
+        plank.position.set(0.0, 0.05, lerp(4.15, 2.75, easeOutCubic(clamp01(p * 1.4))));
+        alex.root.position.set(-0.35, 0.20, 0.85); alex.root.rotation.set(Math.PI / 2, 0, 0);
+        const pa = alex.samplePose('idle', t); pa.hideGroundAo = 1; pa.lShX = -2.0; pa.rShX = -2.0; alex.applyPose(pa, 0, t); alex.drawFace({ expr: 'determined', t });
+        camera.fov = 47; camera.updateProjectionMatrix();
+        setCamCinema(3.95, 2.38, 7.65, 0.12, 0.65, 3.05, t, 0.38, 0);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'RESCUERS • CALL 911', 'USE A WIDE RESCUE BOARD!', '#0284c7');
+          drawMiniIconPill(hudCtx, '☎', '911', '#10b981');
+        }
+      } else if (shot === 'twist_tide') {
+        activeSc = scSand; tidePlane.visible = true; bloomAmt = 0.30;
+        tidePlane.position.y = lerp(0.05, 0.42, ps);
+        waveFoam.forEach((sp, i) => sp.position.set(((i / 11) - 0.5) * 9, 2.2 - p * 3.5, 0.05));
+        alex.root.visible = true; alex.root.position.set(0, -0.82, 0);
+        const pf = alex.samplePose('panic_hands', t, t * 5); pf.hideGroundAo = 1; alex.applyPose(pf, 0, t); alex.drawFace({ expr: 'panic', t });
+        setCamCinema(1.25, 1.65, lerp(4.65, 3.85, ps), 0, 0.45, 0, t, 0.45, 0.006);
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, 'WAIT — THE 0:06 TWIST!', 'RISING OCEAN TIDE!!', '#dc2626');
+          drawMiniIconPill(hudCtx, '🌊', 'INCOMING', '#38bdf8');
+        }
+      } else if (shot === 'tide_rising') {
+        activeSc = scSand; tidePlane.visible = true; bloomAmt = 0.32;
+        tidePlane.position.y = lerp(0.38, 0.74, ps);
+        alex.root.visible = true; alex.root.position.set(0, -0.82, 0);
+        const pf = alex.samplePose('panic_hands', t, t * 6.5); pf.hideGroundAo = 1; alex.applyPose(pf, 0, t); alex.drawFace({ expr: 'panic', mouth: 'parted', t });
+        setCamCinema(0.55, 1.18, lerp(3.15, 2.55, ps), 0, 0.68, 0, t, 0.55, 0.008);
+        if (!cleanHud) {
+          const ft = lerp(1.8, 4.4, p).toFixed(1);
+          drawTopBadgeV10(hudCtx, 'REAL COASTAL DANGER', 'CALL 911 BEFORE HIGH TIDE!', '#dc2626');
+          drawMiniIconPill(hudCtx, '🌊', `+${ft} FT`, '#ef4444');
+        }
+      } else if (shot === 'safe_shore') {
+        activeSc = scSand;
+        const thE = easeOutBack(clamp01(p * 2.4));
+        ranger.root.visible = alex.root.visible = true;
+        ranger.root.position.set(-0.42, 0, 5.25); ranger.root.rotation.set(0, 0.16, 0);
+        ranger.applyPose(ranger.samplePose('thumbs_up', t, 0, thE), 0.05, t);
+        alex.root.position.set(0.42, 0, 5.25); alex.root.rotation.set(0, -0.14, 0);
+        alex.applyPose(alex.samplePose('thumbs_up', t, 0, thE), 0.04, t);
+        setCamCinema(0, 1.48, lerp(9.55, 8.85, ps), 0, 1.34, 5.25, t, 0.35, 0);
+        const gzR = ranger.computeGazeToWorld(camera.position), gzA = alex.computeGazeToWorld(camera.position);
+        ranger.drawFace({ expr: 'calm_smile', mouth: 'smile', gazeX: gzR.gazeX, gazeY: gzR.gazeY, blinkAmt: blR, t });
+        alex.drawFace({ expr: 'happy', mouth: 'smile', gazeX: gzA.gazeX, gazeY: gzA.gazeY, blinkAmt: blA, t });
+        if (!cleanHud) {
+          drawTopBadgeV10(hudCtx, '✓ STAY SAFE • 911', 'LEAN BACK + WIGGLE SLOW!', '#059669');
+          drawBigStamp(hudCtx, 'OK', SAFE_CX, 540, clamp01(p * 2.5), 94);
+        }
+      } else {
+        activeSc = scSand; animatePit(t, false);
+        const lp = smootherstep(p);
+        alex.root.visible = true; alex.root.position.set(0, 0, lerp(1.15, 0.0, lp));
+        alex.applyPose(alex.samplePose('walk', t, lp * 1.15), 0, t); alex.drawFace({ expr: 'worried', t });
+        setCamCinema(lerp(1.15, 1.55, lp), lerp(1.45, 1.75, lp), lerp(3.45, 3.95, lp), 0, 0.75, 0, t, 0.4, 0);
+        if (!cleanHud) drawTopBadgeV10(hudCtx, '911 • 3-SEC TUTORIAL', 'QUICKSAND?! STOP PULLING!', '#dc2626');
+      }
+
+      if (!cleanHud) {
+        drawFbProgressBar(hudCtx, t, TOTAL_DUR);
+        drawActiveCaption(hudCtx, t, 1245);
+      }
+      renderer.render(activeSc, camera);
+      outCtx.clearRect(0, 0, W, H); outCtx.drawImage(glCanvas, 0, 0);
+      drawCinemaGradeV11(outCtx, t, { vignette: 0.24, grain: 0.015, bloom: bloomAmt, warmCool: 0.18, flash: flashAmt, cutFade });
+      outCtx.drawImage(hudCanvas, 0, 0);
+      return outCanvas.toDataURL('image/jpeg', 0.94);
+    }
+
+    window.__DEBUG_IK__ = (t, who = 'ranger') => {
+      renderCore(t, true);
+      return measureFootIK(scSand, who === 'alex' ? alex : ranger, t);
+    };
+    window.renderFrame = (t) => renderCore(t, false);
+    window.renderCleanFrame = (t) => renderCore(t, true);
+    window.__READY__ = true;
+  </script>
+</body>
+</html>
